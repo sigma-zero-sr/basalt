@@ -115,8 +115,36 @@ class Qwen4Parser(frontend.OutputParser):
     by_id = True
     think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
 
+    # With thinking off the prompt closes the thinking (`<think></think>`), but the model now and then writes a thinking
+    # block anyway, under its usual heading and ended by its `</think>` token (seen on image prompts). A reply that opens
+    # with that heading is held until it can be told apart, and is then read as the thinking it is, not as the answer.
+    LEAKED_THINKING = "Thinking Process"
+
+    def __init__(self, thinking: bool = True, tools=None, stream_tools: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools)
+        self.sniff = not thinking
+        self.sniffed = ""
+        self.leaked = False         # in a leaked block: the newlines the model writes after its </think> are not the answer's
+
     def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
-        return [_event_text(e) for e in super().feed(delta, final=final)]
+        if self.sniff:
+            self.sniffed += delta
+            lead = self.sniffed.lstrip()
+            if not final and len(lead) < len(self.LEAKED_THINKING) and self.LEAKED_THINKING.startswith(lead):
+                return []
+            self.sniff, delta = False, self.sniffed
+            if lead.startswith(self.LEAKED_THINKING):
+                self.state, delta, self.leaked = "reasoning", lead, True
+        out = [_event_text(e) for e in super().feed(delta, final=final)]
+        if self.leaked:
+            for e in out:
+                if e.kind == "content" and e.text:
+                    e.text = e.text.lstrip("\n")
+                    if e.text:
+                        self.leaked = False
+                        break
+            out = [e for e in out if not (e.kind == "content" and not e.text and e.call is None)]
+        return out
 
     def finish(self, capped: bool = False) -> list[frontend.Event]:
         return [_event_text(e) for e in super().finish(capped)]
