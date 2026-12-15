@@ -273,5 +273,35 @@ class RealTemplateTest(unittest.TestCase):
         self.assertLess(out.index("<|im_start|>tool\nA\n"), out.index("<|im_start|>tool\nB\n"))
 
 
+
+class LeakedThinkingTest(unittest.TestCase):
+    """Thinking off: a reply that opens with the model's thinking heading and closes it with </think> is reasoning."""
+
+    def run_parser(self, pieces, thinking=False):
+        from serve.models.qwen4 import MARK, Qwen4Parser
+        p = Qwen4Parser(thinking=thinking)
+        ev = []
+        for piece in pieces:
+            ev += p.feed(piece.replace("</think>", MARK["</think>"]))
+        ev += p.finish()
+        kinds = {}
+        for e in ev:
+            kinds[e.kind] = kinds.get(e.kind, "") + (e.text or "")
+        return kinds
+
+    def test_leaked_block_is_reasoning(self):
+        k = self.run_parser(["Think", "ing Pro", "cess:\nThe user wants", " a caption.", "</think>", "\n\nA red square."])
+        self.assertEqual(k.get("content"), "A red square.")
+        self.assertTrue(k.get("reasoning", "").startswith("Thinking Process:"))
+
+    def test_plain_answers_are_unchanged(self):
+        self.assertEqual(self.run_parser(["Thin", "king about it, yes."]), {"content": "Thinking about it, yes."})
+        self.assertEqual(self.run_parser(["Th"]), {"content": "Th"})
+        self.assertEqual(self.run_parser(["A ", "Thinking Process: later"]), {"content": "A Thinking Process: later"})
+
+    def test_thinking_on_is_unchanged(self):
+        k = self.run_parser(["Thinking Process: x", "</think>", "answer"], thinking=True)
+        self.assertEqual(k.get("content"), "answer")
+
 if __name__ == "__main__":
     unittest.main()
