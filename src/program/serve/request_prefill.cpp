@@ -2,6 +2,11 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+
 namespace basalt::program::serve {
 
 Flow Request::read_prompt() {
@@ -87,6 +92,24 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // The start of the last turn before the reply (the user's message, or the tool results of an agent step): the turn
+    // checkpoint above covers that message, so a request whose last message differs - the finished message after typing
+    // warmups, an edited or regenerated question - found only the root and read the whole conversation again.  A
+    // checkpoint where that turn opens lets it read just the new message.  Only when at least --prompt-cache-root tokens
+    // come before it in this read (as the root: a shorter part is cheaper to read again, and every stop moves the read's
+    // chunk edges).  BASALT_USER_TURN_CHECKPOINT=0 turns it off.
+    user_at = -1;
+    static const bool user_turn_checkpoint = [] {
+        const char* v = std::getenv("BASALT_USER_TURN_CHECKPOINT");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (user_turn_checkpoint && runtime_.o.prompt_cache > 0 && runtime_.o.turn_token >= 0 && turn_at > 0)
+        for (int64_t i = turn_at - 1; i > std::max({resume, root_at, media_at}); --i)
+            if (ids[(size_t) i] == runtime_.o.turn_token) {
+                const int64_t from = std::max({resume, root_at, media_at, (int64_t) 0});
+                if (runtime_.o.prompt_cache_root > 0 && i - from >= runtime_.o.prompt_cache_root) user_at = i;
+                break;
+            }
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -94,7 +117,9 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    std::array<int64_t, 6> stops{root_at, media_prefix_at, media_at, user_at, turn_at, n - 1};
+    std::sort(stops.begin(), stops.end());
+    for (const int64_t to : stops) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
