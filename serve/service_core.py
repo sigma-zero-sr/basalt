@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
+from serve.engine.slots import PriorityLock
 from serve.frontend import LITERAL_TAGS, ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
@@ -314,7 +315,7 @@ class ServiceCore:
         # a request's own grammar needs --gbnf-grammar on and an engine started with --grammar
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
-        self.fifo = threading.Lock()
+        self.fifo = PriorityLock()                      # the single turn: interactive requests first (engine/slots.py)
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}

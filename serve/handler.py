@@ -16,6 +16,7 @@ from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
+from serve.engine import slots
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
 from serve.security import (host_allowed, host_names_for, key_matches, origin_allowed, page_origin, peer_of,
@@ -379,6 +380,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_GET(self):
+            slots.REQUEST.priority = slots.REQUEST.arrived = None   # a kept-alive thread's last request does not count
             path = request_path(self.path)
             if not _serves(path, surface):
                 self._drain_body()
@@ -566,6 +568,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_POST(self):
+            slots.REQUEST.priority = slots.REQUEST.arrived = None   # a kept-alive thread's last request does not count
             path = request_path(self.path)   # clients post /v1/messages?beta=true
             if not _serves(path, surface):
                 self._drain_body()
@@ -764,6 +767,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
+                # queue order: the body's "priority" (>= 2 or none: interactive, else background), see engine/slots.py
+                slots.REQUEST.priority = req.get("priority") if isinstance(req, dict) else None
+                slots.REQUEST.arrived = self.svc.request_ctx.arrived
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                     if path == "/v1/responses":
                         self._responses(req)

@@ -15,6 +15,10 @@ whenever another does.
 
 `max_queue` caps the requests waiting (QueueFull, a 429) and `queue_timeout` how long one waits (QueueTimeout, a 503).
 
+The queue is ordered interactive first, then by arrival (the body's "priority", see engine/slots.py): an interactive
+request waits only behind the interactive ones queued before it, so it may go at once, or decide the next swap, ahead
+of background requests that came earlier.
+
 With a model cache (`model-cache-mib`) a model swapped away from is not ended but put to sleep, its state kept in RAM
 (`park`), and waking it for its next turn takes the place of a load. The cache's budget, the least recently used going
 first, and the RAM floor decide what stays parked; whatever cannot stay is ended and the console says so.
@@ -26,6 +30,7 @@ import hashlib
 import threading
 import time
 
+from serve.engine.slots import priority_class
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
                                  QueueTimeout, ServerStarting)
 from serve.live import LiveRequests
@@ -69,12 +74,13 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix", "cls")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
         self.replica, self.generation, self.session = svc, generation, session
         self.prefix = prefix[:POOL_PREFIX_CHARS]
+        self.cls = priority_class() if holds else 0     # 0 interactive, 1 background; a preload has no request
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -168,14 +174,15 @@ class Router(RouterStatus):
             out += ([s for s in rest if not self.busy[s]] + [s for s in rest if self.busy[s]])[:over]
         return out
 
-    def _held_back(self, svc) -> bool:
+    def _held_back(self, svc, ahead=None) -> bool:
         """Whether turns for `svc` wait rather than go: it is not loaded, being unloaded or swapped out, or the first
-        waiting request for a model not loaded, queued before any of its own, needs it gone. Caller holds the lock."""
+        waiting request for a model not loaded, queued before any of its own, needs it gone. `ahead`: only these
+        queued turns count (the ones a new turn would queue behind), else the whole queue. Caller holds the lock."""
         if svc not in self.active or self._unloading is svc:
             return True
         if self.swap is not None and svc in self.swap["victims"]:
             return True
-        for turn in self.queue:
+        for turn in self.queue if ahead is None else ahead:
             if turn.svc is svc:                         # its own waiting request is ahead of any swap
                 return False
             if turn.svc not in self.active:
@@ -315,7 +322,7 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
-            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
+            elif not self._held_back(svc, ahead := self._ahead(turn)) and not any(t.svc is svc for t in ahead):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
                 self.refused["full"] += 1
@@ -323,17 +330,26 @@ class Router(RouterStatus):
                     f"{self.max_queue} requests are waiting already (max-queue); try again shortly")
                 print(tagged("queue", f"full: {svc.model} refused, {self.max_queue} waiting (max-queue)"), flush=True)
             else:
-                self.queue.append(turn)
+                self._enqueue(turn)
                 self._start_worker()
                 self.cv.notify_all()
         return turn
+
+    def _ahead(self, turn: Turn) -> list:
+        """The queued turns `turn` would wait behind: every one of its class or a more urgent one. Caller holds the lock."""
+        return [t for t in self.queue if t.cls <= turn.cls]
+
+    def _enqueue(self, turn: Turn) -> None:
+        """Queue `turn` behind the turns of its class or a more urgent one, before any less urgent. Caller holds the lock."""
+        at = next((i for i, t in enumerate(self.queue) if t.cls > turn.cls), len(self.queue))
+        self.queue.insert(at, turn)
 
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:
             if self.slept or self._sleep_control:
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
-            self.queue.append(Turn(svc, holds=False))
+            self._enqueue(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()
 
