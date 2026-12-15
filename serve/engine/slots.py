@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 import time
 from collections.abc import Set
@@ -9,6 +10,11 @@ from collections.abc import Set
 # The request the current handler thread serves: .priority is the body's "priority" (llama.cpp / OpenAI style lane
 # number), .arrived its arrival time. The handler sets both for every request.
 REQUEST = threading.local()
+
+try:
+    INTERACTIVE_SLOTS = max(0, int(os.environ.get("BASALT_INTERACTIVE_SLOTS", "0")))
+except ValueError:
+    INTERACTIVE_SLOTS = 0
 
 
 def priority_class(priority=None) -> int:
@@ -113,8 +119,14 @@ class AdmissionQueue:
         if w in self.waiters:
             self.waiters.remove(w)
 
-    def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset()) -> bool:
-        """Waiters pinned to a busy session keep their place without blocking free slots."""
+    def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset(), free: int | None = None,
+               total: int | None = None) -> bool:
+        """Waiters pinned to a busy session keep their place without blocking free slots. With
+        BASALT_INTERACTIVE_SLOTS=N (and more than N slots) a background request never takes one of the last N free
+        slots, so an interactive request finds a slot at once instead of waiting for a background reply to end."""
+        if w.cls == 1 and free is not None and total is not None and 0 < INTERACTIVE_SLOTS < total \
+                and free <= INTERACTIVE_SLOTS:
+            return False
         if not self.waiters:
             return True
         first = next((waiter for waiter in self.waiters if waiter.pinned_session not in busy_sessions), None)
