@@ -24,6 +24,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
+from serve.engine import slots
 from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
@@ -853,6 +854,9 @@ def make_handler(target: Service | Router):
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
+                # queue order: the body's "priority" (>= 2 or none: interactive, else background), see engine/slots.py
+                slots.REQUEST.priority = req.get("priority") if isinstance(req, dict) else None
+                slots.REQUEST.arrived = self.svc.request_ctx.arrived
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                     if path == "/v1/responses":
                         self._responses(req)
