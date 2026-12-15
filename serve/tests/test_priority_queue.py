@@ -70,5 +70,26 @@ class AdmissionOrderTest(unittest.TestCase):
         self.assertTrue(q.may_go(bg))
 
 
+
+class InteractiveSlotsTest(unittest.TestCase):
+    def test_background_leaves_the_last_slot(self):
+        q = AdmissionQueue()
+        old = slots.INTERACTIVE_SLOTS
+        try:
+            slots.INTERACTIVE_SLOTS = 1
+            as_request(0, 1.0)
+            bg = q.join()
+            self.assertTrue(q.may_go(bg, free=2, total=3))      # two free: background may take one
+            self.assertFalse(q.may_go(bg, free=1, total=3))     # the last free slot is kept for interactive
+            self.assertTrue(q.may_go(bg, free=1, total=1))      # one slot in all: no reservation
+            as_request(2, 2.0)
+            chat = q.join()
+            self.assertTrue(q.may_go(chat, free=1, total=3))    # interactive takes the kept slot
+            slots.INTERACTIVE_SLOTS = 0
+            q.leave(chat)
+            self.assertTrue(q.may_go(bg, free=1, total=3))      # off: as before
+        finally:
+            slots.INTERACTIVE_SLOTS = old
+
 if __name__ == "__main__":
     unittest.main()

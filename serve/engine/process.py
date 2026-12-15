@@ -1719,7 +1719,8 @@ class ProcessEngine:
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
-                                        if self.admission.may_go(ticket, busy_sessions):
+                                        free = sum(1 for b in self.slot_order if not self.slot_busy[b])
+                                        if self.admission.may_go(ticket, busy_sessions, free, len(self.slot_order)):
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session)
                                             slot_gen = self.gen
